@@ -1,0 +1,462 @@
+<!doctype html>
+<!--
+  =============================================================================
+  index.html: the web UI for the Shoes Search Agent (served by src/server.js).
+
+  LAYOUT
+    LEFT  : chat. You type requirements, Claude's answer appears here.
+    RIGHT : 3 tabs
+            1. Agent activity : every step live (input → session → skill →
+                                tool call → tool result → final response)
+            2. Top 5          : the 5 best products as cards (image, price, link)
+            3. All products   : every product found, with filter / sort / search
+
+  HOW IT GETS LIVE UPDATES
+    sendMessage() POSTs to /api/chat. The server keeps the response open and
+    streams events ("data: {...}\n\n"). We read the stream piece by piece and
+    call handleEvent() for each event, which updates the panels.
+
+  LIBRARIES (loaded from a CDN)
+    marked    : converts Claude's Markdown answer (tables, bold) into HTML
+    DOMPurify : cleans that HTML so nothing unsafe from scraped text can run
+  =============================================================================
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Shoes Search Agent</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+  <style>
+    /* ---------- Colour tokens (light + dark mode) ---------- */
+    :root {
+      --bg: #f6f7f9; --panel: #ffffff; --panel-2: #f1f3f6; --border: #e3e6eb;
+      --text: #1b1f24; --muted: #667085; --accent: #ff6a3d; --accent-ink: #ffffff;
+      --ok: #12a150; --err: #d92d20; --info: #2e6be6;
+      --amazon: #ff9900; --flipkart: #2874f0; --meesho: #9f2089;
+      --radius: 12px; --shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1115; --panel: #171a21; --panel-2: #1e222b; --border: #2a2f3a;
+        --text: #e7e9ee; --muted: #9aa3b2; --shadow: none;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body { background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    a { color: var(--info); }
+
+    /* ---------- Two-column layout ---------- */
+    .app { display: grid; grid-template-columns: minmax(360px, 42%) 1fr; height: 100vh; gap: 12px; padding: 12px; }
+    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); display: flex; flex-direction: column; min-height: 0; }
+    .panel-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+    .panel-head h1 { font-size: 16px; margin: 0; }
+    .chip { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); }
+    .spacer { flex: 1; }
+    button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); padding: 6px 12px; }
+    button.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+
+    /* ---------- Chat ---------- */
+    .messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .msg { max-width: 92%; padding: 10px 14px; border-radius: 14px; word-wrap: break-word; }
+    .msg.user { align-self: flex-end; background: var(--accent); color: var(--accent-ink); border-bottom-right-radius: 4px; }
+    .msg.bot { align-self: flex-start; background: var(--panel-2); border-bottom-left-radius: 4px; max-width: 100%; }
+    .msg.bot table { border-collapse: collapse; width: 100%; font-size: 12.5px; margin: 8px 0; display: block; overflow-x: auto; }
+    .msg.bot th, .msg.bot td { border: 1px solid var(--border); padding: 4px 6px; text-align: left; vertical-align: top; }
+    .msg.bot th { background: var(--panel); }
+    .msg.bot h3 { margin: 10px 0 4px; font-size: 14px; }
+    .msg.bot p { margin: 6px 0; }
+    .msg.status { align-self: flex-start; color: var(--muted); font-style: italic; background: none; padding: 0 4px; }
+    .examples { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 8px; }
+    .examples button { font-size: 12px; padding: 4px 10px; border-radius: 999px; }
+    .composer { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
+    .composer textarea { flex: 1; resize: none; height: 44px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font: inherit; }
+
+    /* ---------- Tabs ---------- */
+    .tabs { display: flex; gap: 4px; padding: 8px 12px 0; border-bottom: 1px solid var(--border); }
+    .tab { border: none; background: none; padding: 8px 12px; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); font-weight: 600; }
+    .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+    .tab .count { margin-left: 4px; }
+    .tab-body { flex: 1; overflow-y: auto; padding: 16px; display: none; }
+    .tab-body.active { display: block; }
+    .empty { color: var(--muted); text-align: center; padding: 48px 16px; }
+
+    /* ---------- Activity timeline ---------- */
+    .timeline { list-style: none; margin: 0; padding: 0; position: relative; }
+    .step { position: relative; padding: 0 0 14px 34px; }
+    .step::before { content: ""; position: absolute; left: 11px; top: 24px; bottom: 0; width: 2px; background: var(--border); }
+    .step:last-child::before { display: none; }
+    .step .dot { position: absolute; left: 0; top: 0; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; background: var(--panel-2); border: 1px solid var(--border); }
+    .step.ok .dot { background: color-mix(in srgb, var(--ok) 15%, var(--panel)); border-color: var(--ok); }
+    .step.err .dot { background: color-mix(in srgb, var(--err) 15%, var(--panel)); border-color: var(--err); }
+    .step.run .dot { animation: pulse 1.2s infinite; border-color: var(--accent); }
+    @keyframes pulse { 50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 20%, transparent); } }
+    .step .title { font-weight: 600; display: flex; gap: 8px; align-items: baseline; }
+    .step .time { font-size: 11px; color: var(--muted); font-weight: 400; margin-left: auto; font-variant-numeric: tabular-nums; }
+    .step .desc { color: var(--muted); margin-top: 2px; }
+    .step details { margin-top: 6px; }
+    .step summary { cursor: pointer; color: var(--info); font-size: 12px; }
+    pre { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow: auto; max-height: 320px; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+    .site-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+    .site-pill { font-size: 12px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); }
+    .site-pill.fail { border-color: var(--err); color: var(--err); }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin-top: 8px; }
+    .stat { background: var(--panel-2); border-radius: 8px; padding: 6px 10px; }
+    .stat b { display: block; font-size: 15px; }
+    .stat span { font-size: 11px; color: var(--muted); }
+
+    /* ---------- Product cards ---------- */
+    .badge { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px; color: #fff; text-transform: capitalize; }
+    .badge.amazon { background: var(--amazon); color: #1b1f24; }
+    .badge.flipkart { background: var(--flipkart); }
+    .badge.meesho { background: var(--meesho); }
+    .top5 { display: flex; flex-direction: column; gap: 12px; }
+    .top-card { display: grid; grid-template-columns: 44px 120px 1fr; gap: 14px; align-items: center; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+    .top-card .rank { font-size: 26px; font-weight: 800; color: var(--accent); text-align: center; }
+    .top-card img, .p-card img { width: 100%; aspect-ratio: 1; object-fit: contain; background: #fff; border-radius: 8px; }
+    .top-card h4 { margin: 4px 0; font-size: 15px; }
+    .price { font-size: 18px; font-weight: 800; }
+    .mrp { color: var(--muted); text-decoration: line-through; margin-left: 6px; font-size: 13px; }
+    .off { color: var(--ok); font-weight: 700; margin-left: 6px; font-size: 13px; }
+    .reason { color: var(--muted); margin: 4px 0 8px; }
+    .open-btn { display: inline-block; background: var(--accent); color: var(--accent-ink); text-decoration: none; padding: 6px 14px; border-radius: 8px; font-weight: 600; }
+    .filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; position: sticky; top: -16px; background: var(--panel); padding: 8px 0; z-index: 1; }
+    .filters input, .filters select { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font: inherit; }
+    .filters input { flex: 1; min-width: 140px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
+    .p-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 6px; text-decoration: none; color: inherit; position: relative; }
+    .p-card:hover { border-color: var(--accent); }
+    .p-card.is-top { border: 2px solid var(--accent); }
+    .p-card .t { font-size: 12.5px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .p-card .meta { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); }
+    .top-tag { position: absolute; top: 6px; left: 6px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 6px; }
+
+    /* ---------- Mobile: stack the two panels ---------- */
+    @media (max-width: 900px) {
+      .app { grid-template-columns: 1fr; height: auto; }
+      .panel { height: 80vh; }
+      .top-card { grid-template-columns: 32px 80px 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- ======================= LEFT: CHAT ======================= -->
+    <section class="panel">
+      <div class="panel-head">
+        <h1>👟 Shoes Search Agent</h1>
+        <span class="chip" id="modelChip">model: …</span>
+        <span class="spacer"></span>
+        <button id="newChatBtn" title="Forget the conversation and start fresh">New chat</button>
+      </div>
+      <div class="messages" id="messages">
+        <div class="msg bot">Hi! Tell me what shoes you need: type, size, budget, brand or color. I'll search <b>Amazon</b>, <b>Flipkart</b> and <b>Meesho</b> and pick the top 5 for you.</div>
+      </div>
+      <div class="examples" id="examples">
+        <button>white sneakers men size 9 under 2500</button>
+        <button>running shoes women good rating under 3000</button>
+        <button>black formal shoes for office</button>
+        <button>kids school shoes size 2</button>
+      </div>
+      <form class="composer" id="composer">
+        <textarea id="input" placeholder="Describe the shoes you want…  (Enter to send)"></textarea>
+        <button class="primary" id="sendBtn" type="submit">Send</button>
+      </form>
+    </section>
+
+    <!-- ======================= RIGHT: TABS ======================= -->
+    <section class="panel">
+      <div class="tabs">
+        <button class="tab active" data-tab="activity">⚙️ Agent activity</button>
+        <button class="tab" data-tab="top">🏆 Top 5 <span class="chip count" id="topCount">0</span></button>
+        <button class="tab" data-tab="all">📦 All products <span class="chip count" id="allCount">0</span></button>
+      </div>
+
+      <div class="tab-body active" id="tab-activity">
+        <div class="empty" id="activityEmpty">Send a message to watch the agent work step by step.</div>
+        <ol class="timeline" id="timeline"></ol>
+      </div>
+
+      <div class="tab-body" id="tab-top">
+        <div class="empty" id="topEmpty">The top 5 picks appear here when the agent finishes.</div>
+        <div class="top5" id="top5"></div>
+      </div>
+
+      <div class="tab-body" id="tab-all">
+        <div class="filters">
+          <input id="fText" placeholder="Filter by name / brand…" />
+          <select id="fSite">
+            <option value="">All sites</option><option>amazon</option><option>flipkart</option><option>meesho</option>
+          </select>
+          <select id="fSort">
+            <option value="">Sort: relevance</option>
+            <option value="price-asc">Price: low → high</option>
+            <option value="price-desc">Price: high → low</option>
+            <option value="rating">Rating: high → low</option>
+          </select>
+        </div>
+        <div class="empty" id="allEmpty">Every product the scrapers find appears here.</div>
+        <div class="grid" id="grid"></div>
+      </div>
+    </section>
+  </div>
+
+<script>
+/* =============================================================================
+   STATE
+   ========================================================================== */
+let sessionId = null;   // conversation id from the server; sent back so follow-ups continue
+let allProducts = [];   // every product from every tool_result in this conversation
+let topUrls = new Set();// URLs of the current top 5, to highlight them in "All products"
+let busy = false;       // true while the agent is running (disables the Send button)
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const rupees = (n) => (n == null ? "—" : "₹" + Number(n).toLocaleString("en-IN"));
+const secs = (ms) => (ms / 1000).toFixed(1) + "s";
+
+/* Show the model name in the header */
+fetch("/api/info").then((r) => r.json()).then((i) => ($("modelChip").textContent = "model: " + i.model)).catch(() => {});
+
+/* =============================================================================
+   TABS
+   ========================================================================== */
+function showTab(name) {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+  document.querySelectorAll(".tab-body").forEach((b) => b.classList.toggle("active", b.id === "tab-" + name));
+}
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
+
+/* =============================================================================
+   CHAT
+   ========================================================================== */
+function addMessage(cls, html) {
+  const div = document.createElement("div");
+  div.className = "msg " + cls;
+  div.innerHTML = html;
+  $("messages").appendChild(div);
+  $("messages").scrollTop = $("messages").scrollHeight;
+  return div;
+}
+
+/* Markdown → safe HTML. Links open in a new tab. */
+function renderMarkdown(md) {
+  const html = DOMPurify.sanitize(marked.parse(md || ""));
+  return html.replace(/<a /g, '<a target="_blank" rel="noopener" ');
+}
+
+$("composer").addEventListener("submit", (e) => { e.preventDefault(); sendMessage($("input").value); });
+$("input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage($("input").value); }
+});
+$("examples").addEventListener("click", (e) => { if (e.target.tagName === "BUTTON") sendMessage(e.target.textContent); });
+$("newChatBtn").addEventListener("click", () => {
+  sessionId = null; allProducts = []; topUrls = new Set();
+  $("messages").innerHTML = ""; $("timeline").innerHTML = ""; $("top5").innerHTML = "";
+  $("activityEmpty").style.display = $("topEmpty").style.display = "";
+  renderAll();
+  addMessage("bot", "New chat started. What shoes are you looking for?");
+});
+
+/* =============================================================================
+   SEND + READ THE LIVE STREAM
+   fetch() a POST, then read response.body chunk by chunk. Events are separated
+   by a blank line ("\n\n"), and each event line starts with "data: ".
+   ========================================================================== */
+async function sendMessage(text) {
+  text = text.trim();
+  if (!text || busy) return;
+  busy = true; $("sendBtn").disabled = true; $("input").value = "";
+  addMessage("user", esc(text));
+  const status = addMessage("status", "Agent is working… (see Agent activity →)");
+  showTab("activity");
+  $("activityEmpty").style.display = "none";
+  // Separator in the timeline for each new message
+  $("timeline").insertAdjacentHTML("beforeend", `<li class="step"><div class="dot">💬</div><div class="title">New request</div></li>`);
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: text, sessionId }),
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop(); // the last part may be incomplete, so keep it for the next chunk
+      for (const part of parts) {
+        if (part.startsWith("data: ")) handleEvent(JSON.parse(part.slice(6)), status);
+      }
+    }
+  } catch (err) {
+    handleEvent({ type: "error", message: err.message, t: 0 }, status);
+  } finally {
+    busy = false; $("sendBtn").disabled = false; $("input").focus();
+  }
+}
+
+/* =============================================================================
+   EVENTS → UI
+   Each event from agent.js becomes one step in the timeline, and some also
+   update the chat, the Top 5 tab or the All products tab.
+   ========================================================================== */
+let runningStep = null; // the step that shows the "working" pulse
+
+function addStep({ icon, title, desc = "", t = 0, state = "ok", details = "" }) {
+  if (runningStep) runningStep.classList.remove("run");
+  const li = document.createElement("li");
+  li.className = "step " + state;
+  li.innerHTML = `<div class="dot">${icon}</div>
+    <div class="title">${title}<span class="time">+${secs(t)}</span></div>
+    ${desc ? `<div class="desc">${desc}</div>` : ""}
+    ${details}`;
+  $("timeline").appendChild(li);
+  if (state === "run") runningStep = li;
+  li.scrollIntoView({ block: "nearest" });
+  return li;
+}
+const detailsBlock = (label, obj) =>
+  `<details><summary>${label}</summary><pre>${esc(typeof obj === "string" ? obj : JSON.stringify(obj, null, 2))}</pre></details>`;
+
+function handleEvent(e, statusEl) {
+  switch (e.type) {
+    case "input":
+      addStep({ icon: "📝", title: "Input received", t: e.t,
+        desc: `“${esc(e.text)}” ${e.resumed ? "· follow-up (same conversation)" : "· new conversation"}` });
+      break;
+
+    case "init":
+      sessionId = e.sessionId; // remember it for follow-up messages
+      addStep({ icon: "⚙️", title: "Agent session started", t: e.t, state: e.skillLoaded ? "ok" : "err",
+        desc: `Model <b>${esc(e.model)}</b> · skill ${e.skillLoaded ? "<b>shoe-search</b> loaded" : "NOT loaded"} · tools: ${esc(e.tools.join(", "))}`,
+        details: detailsBlock("Session details", { sessionId: e.sessionId, model: e.model, skills: e.skills, tools: e.tools }) });
+      addStep({ icon: "🧠", title: "Claude is reading your requirements…", t: e.t, state: "run" });
+      break;
+
+    case "skill":
+      addStep({ icon: "📘", title: "Using shoe-search skill", t: e.t,
+        desc: "Claude loads SKILL.md: how to extract requirements, filter, rank and format." });
+      break;
+
+    case "claude_text":
+      addStep({ icon: "💭", title: "Claude says", t: e.t, desc: esc(e.text).slice(0, 400) });
+      break;
+
+    case "tool_call": {
+      const i = e.input;
+      const parts = [`query <b>“${esc(i.query)}”</b>`, `sites: ${esc((i.sites || ["amazon", "flipkart", "meesho"]).join(", "))}`];
+      if (i.minPrice != null) parts.push(`min ${rupees(i.minPrice)}`);
+      if (i.maxPrice != null) parts.push(`max ${rupees(i.maxPrice)}`);
+      addStep({ icon: "🔎", title: "Tool call: search_products", t: e.t, state: "run",
+        desc: parts.join(" · ") + "<br>Playwright is opening the sites in a real browser…",
+        details: detailsBlock("Tool input (JSON Claude sent)", i) });
+      break;
+    }
+
+    case "tool_result": {
+      const pills = e.sites.map((s) => s.ok
+        ? `<span class="site-pill"><span class="badge ${s.site}">${s.site}</span> ${s.count} products · ${secs(s.ms)}</span>`
+        : `<span class="site-pill fail">${s.site}: failed · ${esc(s.error)}</span>`).join("");
+      addStep({ icon: "📦", title: `Tool result: ${e.products.length} products`, t: e.t,
+        desc: `for “${esc(e.query)}”<div class="site-row">${pills}</div>`,
+        details: detailsBlock("Raw tool output sent back to Claude", { query: e.query, sites: e.sites, products: e.products }) });
+      addStep({ icon: "🧠", title: "Claude is filtering & ranking…", t: e.t, state: "run" });
+      // Add the products to the "All products" tab (de-duplicated by URL)
+      const known = new Set(allProducts.map((p) => p.url));
+      for (const p of e.products) if (!known.has(p.url)) allProducts.push(p);
+      renderAll();
+      break;
+    }
+
+    case "final": {
+      const s = e.stats || {};
+      addStep({ icon: "✅", title: "Final response", t: e.t,
+        desc: `Top ${e.top5.length} products picked`,
+        details: `<div class="stats">
+            <div class="stat"><b>${secs(s.durationMs || 0)}</b><span>total time</span></div>
+            <div class="stat"><b>${s.turns ?? "—"}</b><span>agent turns</span></div>
+            <div class="stat"><b>${(s.inputTokens ?? 0).toLocaleString()}</b><span>input tokens</span></div>
+            <div class="stat"><b>${(s.cacheReadTokens ?? 0).toLocaleString()}</b><span>cached tokens</span></div>
+            <div class="stat"><b>${(s.outputTokens ?? 0).toLocaleString()}</b><span>output tokens</span></div>
+            <div class="stat"><b>$${(s.costUsd ?? 0).toFixed(3)}</b><span>API-price estimate*</span></div>
+          </div>
+          <div class="desc" style="font-size:11px">* With a Claude Pro login this is not billed. It counts toward your plan's usage limits.</div>
+          ${detailsBlock("Raw response from Claude (Markdown + top5 JSON)", e.rawResponse)}
+          ${detailsBlock("Parsed top 5 (JSON)", e.top5)}` });
+      if (runningStep) runningStep.classList.remove("run");
+      statusEl.remove();
+      addMessage("bot", renderMarkdown(e.markdown));
+      renderTop5(e.top5);
+      renderAll();
+      if (e.top5.length) showTab("top"); // jump to the result
+      break;
+    }
+
+    case "error":
+      addStep({ icon: "❌", title: "Error", t: e.t || 0, state: "err", desc: esc(e.message) });
+      statusEl.remove();
+      addMessage("bot", "Sorry, something went wrong: " + esc(e.message));
+      break;
+  }
+}
+
+/* =============================================================================
+   TOP 5 TAB
+   ========================================================================== */
+function renderTop5(list) {
+  topUrls = new Set(list.map((p) => p.url));
+  $("topCount").textContent = list.length;
+  $("topEmpty").style.display = list.length ? "none" : "";
+  $("top5").innerHTML = list.map((p, i) => `
+    <div class="top-card">
+      <div class="rank">#${p.rank || i + 1}</div>
+      ${p.image ? `<img src="${esc(p.image)}" alt="" referrerpolicy="no-referrer" loading="lazy">` : "<div></div>"}
+      <div>
+        <span class="badge ${esc(p.site)}">${esc(p.site)}</span>
+        ${p.rating ? `<span class="chip">⭐ ${p.rating}${p.reviews ? " · " + esc(p.reviews) : ""}</span>` : ""}
+        ${p.sponsored ? `<span class="chip">sponsored</span>` : ""}
+        <h4>${esc(p.title)}</h4>
+        <div><span class="price">${rupees(p.price)}</span>
+          ${p.mrp && p.mrp > p.price ? `<span class="mrp">${rupees(p.mrp)}</span>` : ""}
+          ${p.discount ? `<span class="off">${esc(p.discount)} off</span>` : ""}</div>
+        ${p.reason ? `<div class="reason">✔ ${esc(p.reason)}</div>` : ""}
+        <a class="open-btn" href="${esc(p.url)}" target="_blank" rel="noopener">Open on ${esc(p.site)} ↗</a>
+      </div>
+    </div>`).join("");
+}
+
+/* =============================================================================
+   ALL PRODUCTS TAB (with filter, site and sort controls)
+   ========================================================================== */
+function renderAll() {
+  const text = $("fText").value.toLowerCase();
+  const site = $("fSite").value;
+  const sort = $("fSort").value;
+  let list = allProducts.filter((p) => (!site || p.site === site) && (!text || (p.title || "").toLowerCase().includes(text)));
+  if (sort === "price-asc") list = [...list].sort((a, b) => (a.price ?? 1e9) - (b.price ?? 1e9));
+  if (sort === "price-desc") list = [...list].sort((a, b) => (b.price ?? -1) - (a.price ?? -1));
+  if (sort === "rating") list = [...list].sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
+
+  $("allCount").textContent = allProducts.length;
+  $("allEmpty").style.display = allProducts.length ? "none" : "";
+  $("grid").innerHTML = list.map((p) => `
+    <a class="p-card ${topUrls.has(p.url) ? "is-top" : ""}" href="${esc(p.url)}" target="_blank" rel="noopener">
+      ${topUrls.has(p.url) ? `<span class="top-tag">TOP 5</span>` : ""}
+      ${p.image ? `<img src="${esc(p.image)}" alt="" referrerpolicy="no-referrer" loading="lazy">` : ""}
+      <div class="t">${esc(p.title)}</div>
+      <div><b>${rupees(p.price)}</b>${p.discount ? `<span class="off">${esc(p.discount)}</span>` : ""}</div>
+      <div class="meta"><span class="badge ${esc(p.site)}">${esc(p.site)}</span><span>${p.rating ? "⭐ " + p.rating : "no rating"}</span></div>
+    </a>`).join("");
+}
+["fText", "fSite", "fSort"].forEach((id) => $(id).addEventListener("input", renderAll));
+</script>
+</body>
+</html>
